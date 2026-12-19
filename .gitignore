@@ -1,0 +1,16 @@
+# Runtime data / generated files
+rice_shop_db.xlsx
+rice_shop_db_backup*.xlsx
+*.tmp.xlsx
+送貨單/
+
+# Local notification credentials (use notify_config.example.json as a template)
+notify_config.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# macOS
+.DS_Store

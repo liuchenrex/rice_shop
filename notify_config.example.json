@@ -1,10 +1,10 @@
 {
-  "auto_send_on_low_stock": true,
-  "gmail_enabled": true,
+  "auto_send_on_low_stock": false,
+  "gmail_enabled": false,
   "gmail_sender": "",
   "gmail_app_password": "",
   "gmail_receiver": "",
-  "sms_enabled": true,
+  "sms_enabled": false,
   "twilio_sid": "",
   "twilio_token": "",
   "twilio_from": "",
