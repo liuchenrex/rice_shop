@@ -7,7 +7,7 @@
 ## ✨ 主要功能
 
 * **📦 庫存總覽與動態安全庫存**
-  * 自動依未來 7 天預計需求（或歷史每週平均出貨量）計算安全庫存，也支援手動盤點與固定安全門檻。
+  * 自動依「未來 7 天預計需求」與「歷史每週平均出貨量」取較大者計算安全庫存；沒有歷史資料時保留目前門檻，也支援手動盤點與固定安全門檻。
   * 支援從 `米店品項與客人.xlsx` 啟動自動同步與一鍵即時同步，直接修改 Excel 即可增減品項與客戶。
 * **🚚 多品項出貨與送貨單**
   * 支援單筆訂單加入多項商品，內建月曆點選日期、依「紀錄編號／出貨日期」雙向排序。
@@ -29,11 +29,13 @@
 
 ```text
 rice_shop_project/
-├── rice_shop_app.py         # 主程式（後端邏輯 + 大字體 Tkinter 介面）
-├── 米店品項與客人.xlsx        # 來源名單（含「品項」、「客人」兩分頁，無標題列）
-├── rice_shop_db.xlsx        # [自動產生] 系統資料庫（庫存、客戶、出貨、進貨）
-├── notify_config.json       # [自動產生] Gmail 與手機簡訊通知設定檔
-└── 送貨單/                   # [自動產生] 各筆訂單之可列印 HTML 送貨單
+├── rice_shop_app.py             # 主程式（後端邏輯 + 大字體 Tkinter 介面）
+├── 米店品項與客人.xlsx            # 來源名單（含「品項」、「客人」兩分頁，無標題列）
+├── rice_shop_db.xlsx            # [自動產生] 系統資料庫（庫存、客戶、出貨、進貨）
+├── rice_shop_db_backup.xlsx     # [自動產生] 每次啟動時保留的上一份資料庫備份
+├── notify_config.example.json   # 通知設定範例（可複製為 notify_config.json）
+├── notify_config.json           # [本機設定，不進版控] Gmail 與手機簡訊通知設定
+└── 送貨單/                       # [自動產生] 各筆訂單之可列印 HTML 送貨單
 ```
 
 ---
@@ -45,7 +47,12 @@ rice_shop_project/
    ```bash
    pip install pandas numpy openpyxl matplotlib
    ```
-3. **啟動系統**：
+3. **通知設定（可選）**：
+   ```bash
+   cp notify_config.example.json notify_config.json
+   ```
+   不設定也能執行；需要 Gmail／簡訊通知時再到程式右上角「🔔 通知設定」填寫。
+4. **啟動系統**：
    確認 `rice_shop_app.py` 與 `米店品項與客人.xlsx` 位於同一資料夾後執行：
    ```bash
    python rice_shop_app.py

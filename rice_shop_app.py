@@ -4,14 +4,18 @@ import json
 import math
 import html
 import base64
+import shutil
 import smtplib
 import calendar
+import platform
+import traceback
 import webbrowser
 import urllib.request
 import urllib.parse
 from email.message import EmailMessage
 from datetime import datetime, date, timedelta
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 import numpy as np
 import pandas as pd
@@ -51,11 +55,49 @@ RESTOCK_COLS = [
     "進貨單價", "上次單價", "價差", "異動狀態", "總金額", "備註",
 ]
 
-FONT_FAMILY = "Microsoft JhengHei"
+def _platform_font_candidates():
+    system = platform.system()
+    if system == "Darwin":
+        return ["PingFang TC", "Heiti TC", "Microsoft JhengHei", "Noto Sans CJK TC", "Arial Unicode MS"]
+    if system == "Windows":
+        return ["Microsoft JhengHei", "PingFang TC", "Noto Sans CJK TC", "Arial Unicode MS"]
+    return ["Noto Sans CJK TC", "Microsoft JhengHei", "PingFang TC", "Arial Unicode MS"]
+
+
+FONT_CANDIDATES = _platform_font_candidates()
+FONT_FAMILY = FONT_CANDIDATES[0]
 FONT_NORMAL = (FONT_FAMILY, 13)
 FONT_BOLD = (FONT_FAMILY, 13, "bold")
 FONT_LARGE = (FONT_FAMILY, 15, "bold")
 FONT_HEADER = (FONT_FAMILY, 20, "bold")
+
+
+def _set_font_family(family: str):
+    """更新全域字型常數，讓所有後續建立的 Tk 元件使用同一套字型。"""
+    global FONT_FAMILY, FONT_NORMAL, FONT_BOLD, FONT_LARGE, FONT_HEADER
+    FONT_FAMILY = family
+    FONT_NORMAL = (family, 13)
+    FONT_BOLD = (family, 13, "bold")
+    FONT_LARGE = (family, 15, "bold")
+    FONT_HEADER = (family, 20, "bold")
+
+
+def _select_installed_ui_font(root) -> str:
+    """依平台優先順序挑選實際已安裝的繁中字型，避免 macOS 找不到微軟正黑體。"""
+    try:
+        installed = set(tkfont.families(root))
+    except Exception:
+        installed = set()
+    for family in FONT_CANDIDATES:
+        if family in installed:
+            _set_font_family(family)
+            return family
+    try:
+        fallback = tkfont.nametofont("TkDefaultFont", root=root).actual("family")
+        _set_font_family(fallback)
+        return fallback
+    except Exception:
+        return FONT_FAMILY
 
 
 class NotificationService:
@@ -93,6 +135,15 @@ class NotificationService:
         with open(self.config_path, "w", encoding="utf-8") as f:
             json.dump(self.config, f, ensure_ascii=False, indent=2)
 
+    def _has_all(self, keys):
+        return all(str(self.config.get(key, "")).strip() for key in keys)
+
+    def gmail_ready(self):
+        return self._has_all(("gmail_sender", "gmail_app_password", "gmail_receiver"))
+
+    def sms_ready(self):
+        return self._has_all(("twilio_sid", "twilio_token", "twilio_from", "sms_to"))
+
     def send_gmail(self, subject: str, body: str):
         sender = self.config.get("gmail_sender", "").strip()
         pwd = self.config.get("gmail_app_password", "").strip()
@@ -129,19 +180,33 @@ class NotificationService:
 
     def send_all_enabled(self, subject: str, body: str):
         results = []
-        if self.config.get("gmail_enabled"):
-            try:
-                self.send_gmail(subject, body)
-                results.append("✅ Gmail 已發送成功")
-            except Exception as e:
-                results.append(f"❌ Gmail 發送失敗：{e}")
-        if self.config.get("sms_enabled"):
-            try:
-                self.send_sms(f"{subject}\n{body}")
-                results.append("✅ 手機簡訊已發送成功")
-            except Exception as e:
-                results.append(f"❌ 手機簡訊發送失敗：{e}")
-        if not results:
+        gmail_enabled = bool(self.config.get("gmail_enabled"))
+        sms_enabled = bool(self.config.get("sms_enabled"))
+        skipped = []
+
+        if gmail_enabled:
+            if not self.gmail_ready():
+                skipped.append("Gmail")
+            else:
+                try:
+                    self.send_gmail(subject, body)
+                    results.append("✅ Gmail 已發送成功")
+                except Exception as e:
+                    results.append(f"❌ Gmail 發送失敗：{e}")
+
+        if sms_enabled:
+            if not self.sms_ready():
+                skipped.append("手機簡訊")
+            else:
+                try:
+                    self.send_sms(f"{subject}\n{body}")
+                    results.append("✅ 手機簡訊已發送成功")
+                except Exception as e:
+                    results.append(f"❌ 手機簡訊發送失敗：{e}")
+
+        if skipped:
+            results.append(f"ℹ️ {'、'.join(skipped)} 設定不完整，已略過發送。")
+        if not gmail_enabled and not sms_enabled:
             results.append("ℹ️ 尚未啟用 Gmail 或手機簡訊通知（可點選上方「🔔 通知設定」開啟）。")
         return results
 
@@ -256,6 +321,7 @@ class RiceShopBackend:
     def __init__(self, source_excel=SOURCE_EXCEL, db_excel=DB_EXCEL, receipt_dir=RECEIPT_DIR):
         self.source_excel = source_excel
         self.db_excel = db_excel
+        self.db_backup_excel = os.path.splitext(db_excel)[0] + "_backup.xlsx"
         self.receipt_dir = receipt_dir
         self.notifier = NotificationService()
         self.inventory_df = pd.DataFrame(columns=INVENTORY_COLS)
@@ -291,6 +357,11 @@ class RiceShopBackend:
 
     def load_or_initialize(self):
         if os.path.exists(self.db_excel):
+            # 每次啟動先保留上一份資料庫，避免誤改或寫入失敗時無法回復。
+            try:
+                shutil.copy2(self.db_excel, self.db_backup_excel)
+            except OSError:
+                pass
             self.inventory_df = pd.read_excel(self.db_excel, sheet_name="商品庫存")
             self.customers_df = pd.read_excel(self.db_excel, sheet_name="客戶名單")
             self.shipments_df = pd.read_excel(self.db_excel, sheet_name="出貨紀錄")
@@ -432,23 +503,32 @@ class RiceShopBackend:
             item = row["品項名稱"]
             nf = near_future_map.get(item, 0.0)
             hw = hist_weekly_map.get(item, 0.0)
-            if nf > 0:
-                computed = float(math.ceil(nf))
-            elif hw > 0:
-                computed = float(math.ceil(hw))
-            else:
-                computed = 0.0
+            # 同時考量「未來 7 天預估需求」與「歷史週均銷量」，取較大者作為安全庫存。
+            computed = float(math.ceil(max(nf, hw)))
+            if computed <= 0:
+                # 沒有預測或歷史資料時，保留目前門檻（例如手動設定值），不要直接歸零。
+                continue
             self.inventory_df.at[idx, "安全庫存"] = computed
 
         if save:
             self.save_all()
 
     def save_all(self):
-        with pd.ExcelWriter(self.db_excel, engine="openpyxl") as writer:
-            self.inventory_df.to_excel(writer, sheet_name="商品庫存", index=False)
-            self.customers_df.to_excel(writer, sheet_name="客戶名單", index=False)
-            self.shipments_df.to_excel(writer, sheet_name="出貨紀錄", index=False)
-            self.restocks_df.to_excel(writer, sheet_name="進貨紀錄", index=False)
+        tmp_path = self.db_excel + ".tmp.xlsx"
+        try:
+            with pd.ExcelWriter(tmp_path, engine="openpyxl") as writer:
+                self.inventory_df.to_excel(writer, sheet_name="商品庫存", index=False)
+                self.customers_df.to_excel(writer, sheet_name="客戶名單", index=False)
+                self.shipments_df.to_excel(writer, sheet_name="出貨紀錄", index=False)
+                self.restocks_df.to_excel(writer, sheet_name="進貨紀錄", index=False)
+            # 先寫入暫存檔，成功後再原子替換，避免寫到一半損毀原始資料庫。
+            os.replace(tmp_path, self.db_excel)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     def get_item_list(self):
         return self.inventory_df["品項名稱"].tolist()
@@ -590,6 +670,13 @@ class RiceShopBackend:
         if arch_s.empty and arch_r.empty:
             raise ValueError("目前沒有符合條件的資料可封存！")
 
+        protected_paths = {
+            os.path.normcase(os.path.abspath(p))
+            for p in (self.db_excel, self.db_backup_excel, self.source_excel)
+        }
+        if os.path.normcase(os.path.abspath(output_path)) in protected_paths:
+            raise ValueError("封存檔不可覆蓋系統資料庫或來源名單，請另選檔名。")
+
         summary_df = pd.DataFrame(
             [
                 {"項目": "封存時間", "內容": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
@@ -602,16 +689,24 @@ class RiceShopBackend:
             ]
         )
 
-        # 第一步：先寫出封存 Excel 檔
-        with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
-            summary_df.to_excel(writer, sheet_name="封存摘要", index=False)
-            if not arch_s.empty:
-                arch_s.to_excel(writer, sheet_name="出貨紀錄封存", index=False)
-            if not arch_r.empty:
-                arch_r.to_excel(writer, sheet_name="進貨紀錄封存", index=False)
-
-        if not os.path.exists(output_path):
-            raise IOError("封存檔寫入失敗，系統資料保持原狀未清除。")
+        # 第一步：先寫出封存 Excel 檔（先寫暫存檔，成功後才替換，避免中斷造成半個檔案）
+        tmp_path = output_path + ".tmp.xlsx"
+        try:
+            with pd.ExcelWriter(tmp_path, engine="openpyxl") as writer:
+                summary_df.to_excel(writer, sheet_name="封存摘要", index=False)
+                if not arch_s.empty:
+                    arch_s.to_excel(writer, sheet_name="出貨紀錄封存", index=False)
+                if not arch_r.empty:
+                    arch_r.to_excel(writer, sheet_name="進貨紀錄封存", index=False)
+            if not os.path.exists(tmp_path):
+                raise IOError("封存檔寫入失敗，系統資料保持原狀未清除。")
+            os.replace(tmp_path, output_path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
         # 第二步：確認檔案已寫出後，再從系統清除（不動現有庫存）
         if not arch_s.empty:
@@ -741,6 +836,8 @@ class RiceShopBackend:
 <meta charset="UTF-8">
 <title>米店送貨單 {html.escape(order_id)}</title>
 <style>
+  @page {{ size: A4 portrait; margin: 10mm; }}
+  * {{ box-sizing: border-box; }}
   body {{
     font-family: "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif;
     background: #f4f6f8; margin: 0; padding: 24px; color: #222;
@@ -750,23 +847,37 @@ class RiceShopBackend:
     border: 2px solid #222; border-radius: 6px; padding: 32px 36px;
     box-shadow: 0 4px 14px rgba(0,0,0,0.08);
   }}
-  .title {{ text-align: center; font-size: 30px; font-weight: bold; letter-spacing: 8px; margin-bottom: 4px; }}
+  .title {{ text-align: center; font-size: 30px; font-weight: bold; letter-spacing: 8px; text-indent: 8px; margin-bottom: 4px; }}
   .subtitle {{ text-align: center; font-size: 14px; color: #666; margin-bottom: 22px; }}
-  .meta {{ display: flex; justify-content: space-between; font-size: 18px; margin-bottom: 16px; line-height: 1.9; }}
+  .meta {{ display: flex; justify-content: space-between; gap: 16px; font-size: 18px; margin-bottom: 16px; line-height: 1.9; }}
   table {{ width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 17px; }}
   th, td {{ border: 1.2px solid #444; padding: 12px 10px; text-align: center; }}
   th {{ background: #eef2f6; }}
-  td.left {{ text-align: left; }}
+  td.left {{ text-align: left; overflow-wrap: anywhere; }}
   td.right {{ text-align: right; }}
   .total-row {{ font-weight: bold; font-size: 19px; background: #fafafa; }}
-  .note-box {{ margin-top: 16px; padding: 12px 14px; border: 1.2px dashed #777; font-size: 16px; }}
+  .note-box {{ margin-top: 16px; padding: 12px 14px; border: 1.2px dashed #777; font-size: 16px; overflow-wrap: anywhere; }}
   .signs {{ display: flex; justify-content: space-between; margin-top: 48px; font-size: 17px; }}
   .sign-col {{ width: 44%; border-top: 1.5px solid #333; padding-top: 10px; text-align: center; }}
   .actions {{ text-align: center; margin-top: 24px; }}
   .btn {{ background: #2c3e50; color: #fff; border: none; padding: 12px 28px; font-size: 18px; border-radius: 6px; cursor: pointer; }}
   @media print {{
-    body {{ background: #fff; padding: 0; }}
-    .sheet {{ box-shadow: none; border: 2px solid #000; }}
+    html, body {{ background: #fff; }}
+    body {{ padding: 0; }}
+    .sheet {{
+      max-width: none; margin: 0; padding: 8mm 7mm;
+      border: 1.5px solid #000; border-radius: 0; box-shadow: none;
+    }}
+    thead {{ display: table-header-group; }}
+    tr, .total-row, .note-box, .signs {{ page-break-inside: avoid; break-inside: avoid; }}
+    th {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+    table {{ font-size: 14px; }}
+    th, td {{ padding: 8px 7px; }}
+    .title {{ font-size: 24px; letter-spacing: 6px; text-indent: 6px; }}
+    .subtitle {{ margin-bottom: 12px; }}
+    .meta {{ font-size: 14px; line-height: 1.7; margin-bottom: 10px; }}
+    .note-box {{ font-size: 14px; margin-top: 10px; padding: 8px 10px; }}
+    .signs {{ margin-top: 28px; font-size: 14px; }}
     .actions {{ display: none; }}
   }}
 </style>
@@ -1069,6 +1180,7 @@ class RiceShopUI(tk.Tk):
 
     def __init__(self, backend: RiceShopBackend):
         super().__init__()
+        _select_installed_ui_font(self)
         self.backend = backend
         self.cart_items = []
 
@@ -1374,7 +1486,24 @@ class RiceShopUI(tk.Tk):
             ttk.Entry(sbox, textvariable=vars_map[key], width=34, show=show, font=FONT_NORMAL).grid(row=i, column=1, sticky=tk.W, pady=4)
 
         def save_cfg():
-            self.backend.notifier.save_config({k: v.get() for k, v in vars_map.items()})
+            cfg = {k: v.get() for k, v in vars_map.items()}
+            missing = []
+            if cfg["gmail_enabled"] and not all(
+                str(cfg[key]).strip() for key in ("gmail_sender", "gmail_app_password", "gmail_receiver")
+            ):
+                missing.append("Gmail")
+            if cfg["sms_enabled"] and not all(
+                str(cfg[key]).strip() for key in ("twilio_sid", "twilio_token", "twilio_from", "sms_to")
+            ):
+                missing.append("手機簡訊")
+            if missing and not messagebox.askyesno(
+                "設定不完整",
+                f"{'、'.join(missing)} 已啟用但欄位尚未填完整，仍要儲存嗎？\n"
+                "（未填完整的通道發送時會自動略過）",
+                parent=win,
+            ):
+                return
+            self.backend.notifier.save_config(cfg)
             messagebox.showinfo("已儲存", "通知設定已儲存至 notify_config.json！", parent=win)
 
         def test_send():
@@ -1570,10 +1699,17 @@ class RiceShopUI(tk.Tk):
             self.cart_tree.heading(col, text=col)
             self.cart_tree.column(col, width=w, anchor=tk.CENTER if col != "品項名稱" else tk.W)
         self.cart_tree.pack(fill=tk.X, pady=(4, 6))
+        self.cart_tree.bind("<Double-1>", lambda _e: self.edit_cart_item())
+        ttk.Label(
+            order_box,
+            text="小提示：雙擊清單項目，或按「✏️ 修改選取項」，可直接調整數量與單價。",
+            foreground="#7F8C8D",
+        ).pack(anchor=tk.W, pady=(0, 4))
 
         row3 = ttk.Frame(order_box)
         row3.pack(fill=tk.X)
         ttk.Button(row3, text="❌ 移除選取項", command=self.remove_from_cart).pack(side=tk.LEFT)
+        ttk.Button(row3, text="✏️ 修改選取項", command=self.edit_cart_item).pack(side=tk.LEFT, padx=(8, 0))
         ttk.Button(row3, text="🧹 清空清單", command=self.clear_cart).pack(side=tk.LEFT, padx=8)
         self.lbl_cart_total = ttk.Label(row3, text="本單合計：$0（共 0 項）", font=FONT_LARGE, foreground="#1F618D")
         self.lbl_cart_total.pack(side=tk.LEFT, padx=18)
@@ -1626,6 +1762,15 @@ class RiceShopUI(tk.Tk):
         item = self.cb_ship_item.get()
         info = self.backend.get_stock_info(item)
         last_p = self.backend.get_last_price("shipment", item)
+        prev_item = getattr(self, "_last_ship_hint_item", None)
+
+        # 切換品項時自動帶入上次出貨價；若該品項沒有紀錄則清空，避免誤用其他品項的價格。
+        if prev_item != item:
+            self.var_ship_price.set(f"{last_p:g}" if last_p is not None else "")
+        elif last_p is not None and not self.var_ship_price.get().strip():
+            self.var_ship_price.set(f"{last_p:g}")
+        self._last_ship_hint_item = item
+
         price_txt = f"${last_p:g}" if last_p is not None else "尚無紀錄"
         if info:
             self.lbl_ship_hint.config(text=f"現有庫存：{info['目前庫存']:g} {info['單位']} ｜ 上次出貨價：{price_txt}")
@@ -1671,6 +1816,68 @@ class RiceShopUI(tk.Tk):
             self.cart_items.pop(idx)
             self.refresh_cart_view()
 
+    def edit_cart_item(self):
+        sel = self.cart_tree.selection()
+        if not sel:
+            messagebox.showwarning("提示", "請先選取要修改的出貨清單項目。")
+            return
+        idx = self.cart_tree.index(sel[0])
+        if not (0 <= idx < len(self.cart_items)):
+            return
+
+        entry = self.cart_items[idx]
+        item = entry["item"]
+        info = self.backend.get_stock_info(item)
+        stock_txt = f"{info['目前庫存']:g} {info['單位']}" if info else "-"
+        last_p = self.backend.get_last_price("shipment", item)
+        last_txt = f"${last_p:g}" if last_p is not None else "尚無紀錄"
+
+        win = tk.Toplevel(self)
+        win.title(f"修改出貨項目 - {item}")
+        win.geometry("430x260")
+        win.transient(self)
+        win.grab_set()
+
+        ttk.Label(win, text=f"品項：{item}", font=FONT_BOLD).pack(pady=(14, 2))
+        ttk.Label(win, text=f"目前庫存：{stock_txt} ｜ 上次出貨價：{last_txt}").pack(pady=(0, 8))
+
+        frm = ttk.Frame(win)
+        frm.pack(pady=4)
+        ttk.Label(frm, text="數量：").grid(row=0, column=0, padx=6, pady=6, sticky=tk.E)
+        v_qty = tk.StringVar(value=f"{entry['qty']:g}")
+        ttk.Entry(frm, textvariable=v_qty, width=14, font=FONT_NORMAL).grid(row=0, column=1, padx=6, pady=6)
+        ttk.Label(frm, text="單價：").grid(row=1, column=0, padx=6, pady=6, sticky=tk.E)
+        v_price = tk.StringVar(value=f"{entry['price']:g}")
+        ent_price = ttk.Entry(frm, textvariable=v_price, width=14, font=FONT_NORMAL)
+        ent_price.grid(row=1, column=1, padx=6, pady=6)
+        ent_price.focus_set()
+
+        def confirm():
+            try:
+                qty = float(v_qty.get())
+                price = float(v_price.get())
+                if qty <= 0 or price <= 0:
+                    raise ValueError("數量與單價必須大於 0。")
+
+                info_now = self.backend.get_stock_info(item)
+                other_qty = sum(
+                    x["qty"] for j, x in enumerate(self.cart_items) if j != idx and x["item"] == item
+                )
+                if info_now and (other_qty + qty) > info_now["目前庫存"]:
+                    raise ValueError(
+                        f"庫存不足！目前庫存 {info_now['目前庫存']:g}，清單其他列已佔用 {other_qty:g}。"
+                    )
+
+                last_price = self.backend.get_last_price("shipment", item)
+                _, _, status = self.backend.evaluate_price_change(price, last_price)
+                self.cart_items[idx] = {"item": item, "qty": qty, "price": price, "status": status}
+                self.refresh_cart_view()
+                win.destroy()
+            except ValueError as e:
+                messagebox.showerror("輸入錯誤", str(e), parent=win)
+
+        ttk.Button(win, text="確認修改", command=confirm).pack(pady=14)
+
     def clear_cart(self):
         self.cart_items.clear()
         self.refresh_cart_view()
@@ -1703,27 +1910,45 @@ class RiceShopUI(tk.Tk):
                 self.cart_items,
                 self.var_ship_note.get(),
             )
-            self.cart_items.clear()
-            self.var_ship_note.set("")
-            self.refresh_cart_view()
-            self.refresh_all()
-
-            lines = [
-                f"✅ 訂單 {res['order_id']} 已成立！總金額：${res['grand_total']:,.0f}",
-                f"🧾 合併送貨單已產生：{os.path.basename(res['receipt_path'])}",
-            ]
-            if res["price_alerts"]:
-                lines.append("\n" + "\n".join(res["price_alerts"]))
-            if res["low_alerts"]:
-                lines.append("\n" + "\n".join(res["low_alerts"]))
-            if res["notify_results"]:
-                lines.append("\n自動通知狀態：\n" + "\n".join(res["notify_results"]))
-
-            lines.append("\n是否立即在瀏覽器開啟送貨單（可直接列印或另存 PDF）？")
-            if messagebox.askyesno("出貨完成＆送貨單已產生", "\n".join(lines)):
-                webbrowser.open(f"file://{os.path.abspath(res['receipt_path'])}")
         except ValueError as e:
             messagebox.showerror("訂單建立失敗", str(e))
+            return
+        except Exception as e:
+            traceback.print_exc()
+            messagebox.showerror(
+                "訂單建立失敗",
+                f"系統發生未預期錯誤：\n{e}\n\n"
+                "請確認 Excel 檔案沒有被其他程式（例如 Excel）鎖定，並稍後再試。",
+            )
+            return
+
+        self.cart_items.clear()
+        self.var_ship_note.set("")
+        self.refresh_cart_view()
+        try:
+            self.refresh_all()
+        except Exception as e:
+            traceback.print_exc()
+            messagebox.showwarning("畫面更新失敗", f"訂單已成立，但畫面更新時發生錯誤：\n{e}")
+
+        lines = [
+            f"✅ 訂單 {res['order_id']} 已成立！總金額：${res['grand_total']:,.0f}",
+            f"🧾 合併送貨單已產生：{os.path.basename(res['receipt_path'])}",
+        ]
+        if res["price_alerts"]:
+            lines.append("\n" + "\n".join(res["price_alerts"]))
+        if res["low_alerts"]:
+            lines.append("\n" + "\n".join(res["low_alerts"]))
+        if res["notify_results"]:
+            lines.append("\n自動通知狀態：\n" + "\n".join(res["notify_results"]))
+
+        lines.append("\n是否立即在瀏覽器開啟送貨單（可直接列印或另存 PDF）？")
+        if messagebox.askyesno("出貨完成＆送貨單已產生", "\n".join(lines)):
+            try:
+                webbrowser.open(f"file://{os.path.abspath(res['receipt_path'])}")
+            except Exception as e:
+                traceback.print_exc()
+                messagebox.showerror("無法開啟送貨單", f"送貨單已產生，但無法開啟瀏覽器：\n{e}")
 
     def open_selected_receipt(self):
         sel = self.ship_tree.selection()
